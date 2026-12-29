@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chop Pads test harness</title>
+  <style>
+    body { background: #0f0f0f; color: #ddd; font: 14px system-ui; margin: 20px; }
+    #movie_player { position: relative; width: 640px; }
+    video { width: 640px; display: block; }
+    .ytp-progress-bar { position: relative; height: 4px; margin-top: 16px; background: #555; }
+    input { margin-top: 20px; }
+  </style>
+</head>
+<body>
+  <p>Local test page for the Chop Pads content script (fakes a YouTube watch page).
+     Run <code>python3 -m http.server</code> from the repo root and open <code>/test/harness.html</code>.</p>
+  <div id="movie_player">
+    <video class="html5-main-video" muted controls preload="auto"></video>
+    <div class="ytp-progress-bar"></div>
+  </div>
+  <input id="search" placeholder="typing here should not trigger pads">
+  <script>
+    // python's http.server has no Range support, so load the clip as a blob to keep it seekable.
+    fetch('/test/sample.mp4').then((r) => r.blob()).then((b) => {
+      document.querySelector('video').src = URL.createObjectURL(b);
+    });
+
+    // Pretend to be a YouTube watch URL so the content script activates.
+    history.replaceState(null, '', '/watch?v=harness' + location.hash);
+
+    // Minimal stand-in for the WebExtension APIs the content script uses.
+    const mem = JSON.parse(localStorage.getItem('chop-pads-test') || '{}');
+    const listeners = [];
+    window.browser = {
+      storage: {
+        local: {
+          async get(key) { return key in mem ? { [key]: mem[key] } : {}; },
+          async set(obj) {
+            const changes = {};
+            for (const [k, v] of Object.entries(obj)) { changes[k] = { newValue: v }; mem[k] = v; }
+            localStorage.setItem('chop-pads-test', JSON.stringify(mem));
+            listeners.forEach((fn) => fn(changes, 'local'));
+          },
+          async remove(key) { delete mem[key]; localStorage.setItem('chop-pads-test', JSON.stringify(mem)); },
+        },
+        onChanged: { addListener(fn) { listeners.push(fn); } },
+      },
+      runtime: { onMessage: { addListener(fn) { window.__chopPadsMessage = fn; } } },
+    };
+  </script>
+  <script src="/extension/content.js"></script>
+</body>
+</html>

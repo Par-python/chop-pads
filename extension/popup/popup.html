@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>Chop Pads</h1>
+  <p id="status">Checking this tab…</p>
+  <button id="toggle" hidden>Turn pads off</button>
+  <table>
+    <tr><td><kbd>0</kbd>–<kbd>9</kbd></td><td>Play that chop (an empty pad is set to the current time)</td></tr>
+    <tr><td><kbd>Shift</kbd>+<kbd>0</kbd>–<kbd>9</kbd></td><td>Set or move a chop to the current time</td></tr>
+    <tr><td><kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd></td><td>Nudge the last chop 50 ms (add <kbd>Alt</kbd> for 10 ms)</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>Stop</td></tr>
+    <tr><td>Right-click pad</td><td>Clear that chop</td></tr>
+    <tr><td><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td><td>Turn pads on/off</td></tr>
+  </table>
+  <p class="note">When the pads are off, YouTube's own number-key shortcuts work again.</p>
+  <script src="popup.js"></script>
+</body>
+</html>
