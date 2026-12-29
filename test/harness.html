@@ -45,9 +45,14 @@
         },
         onChanged: { addListener(fn) { listeners.push(fn); } },
       },
-      runtime: { onMessage: { addListener(fn) { window.__chopPadsMessage = fn; } } },
+      runtime: {
+        getURL: (path) => '/extension/' + path,
+        onMessage: { addListener(fn) { window.__chopPadsMessage = fn; } },
+      },
     };
   </script>
+  <script src="/extension/patterns.js"></script>
+  <script src="/extension/audio.js"></script>
   <script src="/extension/content.js"></script>
 </body>
 </html>

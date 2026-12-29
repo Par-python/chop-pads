@@ -9,18 +9,25 @@ put the chops on your **0–9** keys, and play them like pads.
 
 - **10 pads on the number keys.** Press an empty pad's key to drop a chop at the current
   time, then press it again to play from that point. Number-row and numpad keys both work.
+- **Each chop has its own speed and pitch.** Pick a chop, then use `[` / `]` to change its
+  speed (0.5×–2×) and Shift + ↑/↓ to shift its pitch up to ±12 semitones. Speed and pitch
+  are independent: speeding up a chop doesn't make it sound higher unless you turn on **TAPE**,
+  which links them like a record.
+- **Real drums behind you.** Seven grooves played on a sampled acoustic kit: boom bap, rock,
+  funk, half-time, shuffle, disco and lo-fi. Each drum has five velocity layers, and the
+  timing and dynamics are nudged slightly so it sounds played rather than looped. There are
+  fills every four bars, an open hi-hat that the closed hat chokes, a small room sound,
+  tap tempo and a level fader.
 - **Three play modes**
-  - **One-shot**: plays from the chop until the next chop, then stops (the default, for chopping).
-  - **Hold**: plays only while you hold the key down.
-  - **Jump**: jumps to the chop and keeps playing.
-- **Fine-tuning.** Shift + ←/→ nudges the last chop by 50 ms (add Alt for 10 ms) and replays it.
-- **Speed and pitch.** Set the speed from 0.5× to 2×. Untick *Keep pitch* to get a vinyl-style
-  pitch shift.
-- **Markers on the progress bar.** Each chop shows as a coloured line with its number.
-- **Saved per video.** Your chops come back when you reopen the same video.
+  - **1-SHOT**: plays from the chop until the next chop, then stops (the default, for chopping).
+  - **HOLD**: plays only while you hold the key down.
+  - **JUMP**: jumps to the chop and keeps playing.
+- **Fine-tuning.** Shift + ←/→ nudges the selected chop's start by 50 ms (add Alt for 10 ms) and replays it.
+- **Markers on the progress bar.** Each chop shows as an amber line with its number.
+- **Saved per video.** Your chops come back, with their speed and pitch, when you reopen the same video.
 - **Sharing.** *Copy link* gives you a URL like
-  `https://www.youtube.com/watch?v=ID#chops=1:12.5,2:30.25`. Open it with the extension
-  installed and the chops load. *Paste* takes the same link, or just `1:12.5,2:30.25`.
+  `https://www.youtube.com/watch?v=ID#chops=1:12.5,2:30.25:1.1:-2`. Open it with the extension
+  installed and the chops load. *Paste* takes the same link, or just the list.
 - **Works in fullscreen**, and on Shorts.
 
 ## Controls
@@ -29,14 +36,23 @@ put the chops on your **0–9** keys, and play them like pads.
 | --- | --- |
 | `0`–`9` | Play that chop (an empty pad is set to the current time) |
 | `Shift` + `0`–`9` | Set / move that chop to the current time |
-| `Shift` + `←` / `→` | Nudge the last chop 50 ms (`Alt` for 10 ms) |
-| `Esc` | Stop |
+| `Shift` + `←` / `→` | Nudge the selected chop 50 ms (`Alt` for 10 ms) |
+| `Shift` + `↑` / `↓` | Pitch the selected chop up / down a semitone |
+| `[` / `]` | Slow down / speed up the selected chop (`Shift` for 0.01× steps) |
+| `B` | Start / stop the drums |
+| `Esc` | Stop the chop |
 | Right-click a pad | Clear it |
 | `Alt` + `Shift` + `P` | Turn the pads on / off |
 
 While the pads are on, they take over YouTube's own 0–9 "jump to 0–90%" shortcuts.
-Turn them off with ✕ (or `Alt+Shift+P`) and YouTube's keys work normally again.
+Turn them off with OFF (or `Alt+Shift+P`) and YouTube's keys work normally again.
 Keys typed into the search box or comments are never captured.
+
+**How pitch works.** Speed uses Firefox's built-in time-stretching. Pitch sends the video's sound
+through a small pitch shifter built from Web Audio delay lines. It only switches on the first
+time you play a pitched chop, adds about 35 ms of delay to the sound while a chop is pitched,
+and is skipped on videos whose audio the browser won't let extensions read.
+Seeking with YouTube's own controls puts the speed and pitch back to normal.
 
 ## Install
 
@@ -61,6 +77,9 @@ Regular Firefox only installs add-ons that Mozilla has signed. You can either:
 ```
 extension/        the add-on (Manifest V2, no build step)
   content.js      pads, keyboard handling, UI (in a shadow DOM), storage
+  audio.js        pitch shifter, drum sampler, sequencer
+  patterns.js     drum grooves and fills
+  drums/          the drum samples (see Credits)
   background.js   Alt+Shift+P command
   popup/          toolbar popup with status and key help
 test/harness.html a fake YouTube page for testing content.js in any browser
@@ -74,6 +93,13 @@ test/harness.html a fake YouTube page for testing content.js in any browser
 
 Chops are stored only in your browser (`browser.storage.local`). The extension sends nothing anywhere.
 
-## License
+## Credits and license
 
-MIT
+The code is MIT licensed.
+
+The drum sounds in `extension/drums/` are trimmed and re-encoded hits from
+**AVL Drumkits 1.1** (the "Black Pearl" kit) by **Glen MacArthur**,
+<http://www.bandshed.net/avldrumkits/>, licensed **CC BY-SA 3.0**.
+They keep that license: see [`extension/drums/LICENSE-AVL-Drumkits.txt`](extension/drums/LICENSE-AVL-Drumkits.txt).
+Music you make with them is yours to license however you like.
+The copy used here came from the [oramics/sampled](https://github.com/oramics/sampled) collection.

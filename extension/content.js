@@ -4,8 +4,11 @@
  * Keys (while the pads are on):
  *   0-9              play that chop (an empty pad is set to the current time)
  *   Shift + 0-9      set / move that chop to the current time
- *   Shift + ← / →    nudge the last-used chop by 50 ms (add Alt for 10 ms)
- *   Esc              stop playback
+ *   Shift + ← / →    nudge the selected chop's start by 50 ms (add Alt for 10 ms)
+ *   Shift + ↑ / ↓    pitch the selected chop up / down a semitone
+ *   [ / ]            slow down / speed up the selected chop (Shift for fine steps)
+ *   B                start / stop the drums
+ *   Esc              stop the chop
  * Mouse: click a pad to play it, Shift+click to set it, right-click to clear it.
  */
 (() => {
@@ -15,28 +18,39 @@
   window.__chopPadsLoaded = true;
 
   const api = globalThis.browser ?? globalThis.chrome;
+  const { STYLES, STYLE_ORDER } = globalThis.ChopPads.patterns;
+  const { Engine } = globalThis.ChopPads.audio;
 
   const PADS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
-  const HUES = [350, 20, 45, 90, 150, 180, 205, 235, 270, 310];
-  const MODES = {
-    oneshot: 'One-shot', // play until the next chop, then stop
-    hold: 'Hold', // play only while the key / pad is held
-    jump: 'Jump', // jump there and keep playing
-  };
-  const RATES = [0.5, 0.75, 0.85, 0.9, 1, 1.1, 1.15, 1.25, 1.5, 2];
+  const MODES = ['oneshot', 'hold', 'jump'];
+  const MODE_LABEL = { oneshot: '1-SHOT', hold: 'HOLD', jump: 'JUMP' };
+  const SPEED_MIN = 0.5;
+  const SPEED_MAX = 2;
+  const PITCH_RANGE = 12;
   const NUDGE = 0.05;
   const FINE_NUDGE = 0.01;
-  const DEFAULT_SETTINGS = { mode: 'oneshot', rate: 1, keepPitch: true, on: true };
+  const DEFAULT_SETTINGS = {
+    on: true,
+    mode: 'oneshot',
+    tape: false, // speed also changes pitch, like a record
+    drums: { style: 'boombap', bpm: 90, vol: 0.8, fills: true },
+  };
 
   const state = {
     videoId: null,
-    cues: {}, // pad key -> seconds
-    selected: null, // pad last played / set
+    cues: {}, // pad -> { t, speed, pitch }
+    selected: null,
     playing: null, // { pad, start, end } while a one-shot / hold chop is sounding
-    settings: { ...DEFAULT_SETTINGS },
+    settings: structuredClone(DEFAULT_SETTINGS),
+    drumsLoading: false,
   };
 
+  const engine = new Engine((path) => api.runtime.getURL(path));
+
   // ---------------------------------------------------------------- helpers
+
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const round3 = (t) => Math.round(t * 1000) / 1000;
 
   function getVideoId(href = location.href) {
     const url = new URL(href);
@@ -66,22 +80,34 @@
   }
 
   function fmt(t) {
-    if (t == null || !isFinite(t)) return '—';
+    if (t == null || !isFinite(t)) return '-:--.--';
     const m = Math.floor(t / 60);
     const s = t - m * 60;
     return `${m}:${s.toFixed(2).padStart(5, '0')}`;
   }
 
-  function round3(t) {
-    return Math.round(t * 1000) / 1000;
+  const fmtSpeed = (s) => `${s.toFixed(2)}x`;
+  const fmtPitch = (p) => (p > 0 ? `+${p}` : p < 0 ? `${p}` : ' 0');
+
+  function makeCue(t, speed = 1, pitch = 0) {
+    return { t: round3(t), speed: clamp(Math.round(speed * 100) / 100, SPEED_MIN, SPEED_MAX), pitch: clamp(Math.round(pitch), -PITCH_RANGE, PITCH_RANGE) };
   }
 
-  function sortedCueTimes() {
-    return Object.values(state.cues).sort((a, b) => a - b);
+  function normalizeCues(raw) {
+    const out = {};
+    for (const p of PADS) {
+      const v = raw?.[p];
+      if (typeof v === 'number') out[p] = makeCue(v); // saved by v0.1
+      else if (v && typeof v.t === 'number') out[p] = makeCue(v.t, v.speed ?? 1, v.pitch ?? 0);
+    }
+    return out;
   }
 
   function nextCueAfter(t) {
-    return sortedCueTimes().find((c) => c > t + 0.001) ?? Infinity;
+    return Object.values(state.cues)
+      .map((c) => c.t)
+      .sort((a, b) => a - b)
+      .find((c) => c > t + 0.001) ?? Infinity;
   }
 
   // ---------------------------------------------------------------- storage
@@ -91,17 +117,22 @@
 
   async function loadSettings() {
     const got = await storage.get('settings');
-    state.settings = { ...DEFAULT_SETTINGS, ...(got.settings || {}) };
+    const s = got.settings || {};
+    state.settings = {
+      ...structuredClone(DEFAULT_SETTINGS),
+      ...s,
+      drums: { ...DEFAULT_SETTINGS.drums, ...(s.drums || {}) },
+    };
+    if (!MODES.includes(state.settings.mode)) state.settings.mode = 'oneshot';
+    if (!STYLES[state.settings.drums.style]) state.settings.drums.style = 'boombap';
   }
 
-  function saveSettings() {
-    return storage.set({ settings: state.settings });
-  }
+  const saveSettings = () => storage.set({ settings: state.settings });
 
   async function loadCues(id) {
     if (!id) return {};
     const got = await storage.get(cueKey(id));
-    return got[cueKey(id)] || {};
+    return normalizeCues(got[cueKey(id)]);
   }
 
   function saveCues() {
@@ -112,34 +143,44 @@
   }
 
   // ---------------------------------------------------------------- sharing
+  // Format: pad:time[:speed[:pitch]] joined by commas, e.g. 1:12.5,2:30:1.1:-2
+
+  const num = (n) => String(+n.toFixed(3));
 
   function encodeCues(cues) {
-    return PADS.filter((p) => cues[p] != null)
-      .map((p) => `${p}:${cues[p].toFixed(3).replace(/\.?0+$/, '')}`)
+    return PADS.filter((p) => cues[p])
+      .map((p) => {
+        const c = cues[p];
+        const parts = [p, num(c.t)];
+        if (c.speed !== 1 || c.pitch !== 0) parts.push(num(c.speed));
+        if (c.pitch !== 0) parts.push(String(c.pitch));
+        return parts.join(':');
+      })
       .join(',');
   }
 
   function decodeCues(text) {
     const raw = String(text || '').trim();
-    const m = raw.match(/chops=([\d:.,]+)/);
+    const m = raw.match(/chops=([\d:.,-]+)/);
     const body = m ? m[1] : raw;
     const cues = {};
     for (const part of body.split(',')) {
-      const [pad, t] = part.split(':');
+      const [pad, t, speed, pitch] = part.split(':');
       const secs = parseFloat(t);
-      if (PADS.includes(pad) && isFinite(secs) && secs >= 0) cues[pad] = round3(secs);
+      if (!PADS.includes(pad) || !isFinite(secs) || secs < 0) continue;
+      const sp = parseFloat(speed);
+      const pi = parseInt(pitch, 10);
+      cues[pad] = makeCue(secs, isFinite(sp) ? sp : 1, isFinite(pi) ? pi : 0);
     }
     return cues;
   }
 
-  function shareLink() {
-    return `https://www.youtube.com/watch?v=${state.videoId}#chops=${encodeCues(state.cues)}`;
-  }
+  const shareLink = () => `https://www.youtube.com/watch?v=${state.videoId}#chops=${encodeCues(state.cues)}`;
 
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
-      toast('Chop link copied');
+      toast('LINK COPIED');
     } catch {
       window.prompt('Copy your chops:', text);
     }
@@ -147,15 +188,41 @@
 
   // ---------------------------------------------------------------- playback
 
-  function applyPlaybackSettings(video) {
-    if (video.playbackRate !== state.settings.rate) video.playbackRate = state.settings.rate;
-    video.preservesPitch = state.settings.keepPitch;
+  let lastOwnSeek = 0;
+
+  function applyChopSound(video, cue) {
+    video.preservesPitch = !state.settings.tape;
+    if (video.playbackRate !== cue.speed) video.playbackRate = cue.speed;
+    if (cue.pitch !== 0 && engine.routed !== video) {
+      // Web Audio can only read a video's sound if it's same-origin (YouTube's usual
+      // blob: stream). Routing a cross-origin file would silence it, so don't.
+      const src = video.currentSrc || '';
+      const readable = src.startsWith('blob:') || src.startsWith(location.origin);
+      try {
+        if (!readable) throw new Error('cross-origin media: ' + src.slice(0, 40));
+        engine.routeVideo(video);
+        host.dataset.audio = 'routed';
+      } catch (err) {
+        host.dataset.audio = 'error: ' + err.message;
+        console.warn('[Chop Pads] pitch shifting unavailable:', err);
+        toast('PITCH UNAVAILABLE ON THIS VIDEO');
+      }
+    }
+    if (engine.routed === video) engine.setVideoPitch(cue.pitch);
+  }
+
+  // Back to normal when the user takes over (seeks with YouTube's own controls).
+  function restoreNormalSound(video) {
+    if (video.playbackRate !== 1) video.playbackRate = 1;
+    video.preservesPitch = true;
+    if (engine.routed === video) engine.setVideoPitch(0);
   }
 
   function setCue(pad) {
     const video = getVideo();
     if (!video) return;
-    state.cues[pad] = round3(video.currentTime);
+    const old = state.cues[pad];
+    state.cues[pad] = makeCue(video.currentTime, old?.speed ?? 1, old?.pitch ?? 0);
     state.selected = pad;
     saveCues();
     flash(pad);
@@ -173,17 +240,17 @@
   function trigger(pad) {
     const video = getVideo();
     if (!video) return;
-    const start = state.cues[pad];
-    if (start == null) {
+    const cue = state.cues[pad];
+    if (!cue) {
       setCue(pad);
       return;
     }
     state.selected = pad;
     const mode = state.settings.mode;
-    state.playing =
-      mode === 'jump' ? null : { pad, start, end: mode === 'oneshot' ? nextCueAfter(start) : Infinity };
-    applyPlaybackSettings(video);
-    video.currentTime = start;
+    state.playing = mode === 'jump' ? null : { pad, start: cue.t, end: mode === 'oneshot' ? nextCueAfter(cue.t) : Infinity };
+    applyChopSound(video, cue);
+    lastOwnSeek = performance.now();
+    video.currentTime = cue.t;
     const p = video.play();
     if (p && p.catch) p.catch(() => {});
     scheduleStop();
@@ -224,37 +291,131 @@
   }
 
   function nudge(delta) {
-    const pad = state.selected;
+    const cue = state.cues[state.selected];
     const video = getVideo();
-    if (pad == null || state.cues[pad] == null || !video) return;
+    if (!cue || !video) return;
     const max = isFinite(video.duration) ? video.duration : Infinity;
-    state.cues[pad] = round3(Math.min(max, Math.max(0, state.cues[pad] + delta)));
+    cue.t = round3(clamp(cue.t + delta, 0, max));
     saveCues();
-    trigger(pad); // audition the new start point
+    trigger(state.selected); // audition the new start point
   }
 
-  // Watches the playhead so one-shot chops stop exactly at the next chop.
+  /** Change the selected chop's speed or pitch; heard live if it's sounding. */
+  function adjust(field, delta) {
+    const pad = state.selected;
+    const cue = state.cues[pad];
+    if (!cue) return toast('PICK A CHOP FIRST');
+    if (field === 'speed') cue.speed = clamp(Math.round((cue.speed + delta) * 100) / 100, SPEED_MIN, SPEED_MAX);
+    else if (field === 'pitch') cue.pitch = clamp(cue.pitch + delta, -PITCH_RANGE, PITCH_RANGE);
+    else if (field === 'reset') {
+      cue.speed = 1;
+      cue.pitch = 0;
+    }
+    saveCues();
+    const video = getVideo();
+    if (video && !video.paused && soundingPad(video) === pad) applyChopSound(video, cue);
+    render();
+  }
+
+  /** Which pad is being heard: the one-shot/hold chop, or the chop the playhead is in. */
+  function soundingPad(video) {
+    if (!video || video.paused) return null;
+    if (state.playing) return state.playing.pad;
+    const t = video.currentTime;
+    let best = -1;
+    let pad = null;
+    for (const p of PADS) {
+      const c = state.cues[p];
+      if (c && c.t <= t + 0.001 && c.t > best) {
+        best = c.t;
+        pad = p;
+      }
+    }
+    return pad;
+  }
+
   function tick() {
     const video = getVideo();
     const play = state.playing;
     if (video && play) {
       const t = video.currentTime;
-      if (t >= play.end) {
-        stop();
-      } else if (t < play.start - 0.3 || (isFinite(play.end) && t > play.end + 0.3)) {
+      if (t >= play.end) stop();
+      else if (t < play.start - 0.3 || (isFinite(play.end) && t > play.end + 0.3)) {
         state.playing = null; // the user seeked somewhere else
         render();
       }
     }
-    updateActivePad(video);
+    updateLive(video);
     requestAnimationFrame(tick);
+  }
+
+  // ---------------------------------------------------------------- drums
+
+  async function toggleDrums() {
+    engine.ensure();
+    const seq = engine.seq;
+    if (seq.playing) {
+      seq.stop();
+      render();
+      return;
+    }
+    state.drumsLoading = true;
+    render();
+    try {
+      await engine.kit.load();
+    } catch (err) {
+      console.warn('[Chop Pads] could not load drum samples:', err);
+      state.drumsLoading = false;
+      toast('DRUM KIT FAILED TO LOAD');
+      render();
+      return;
+    }
+    state.drumsLoading = false;
+    syncDrumSettings();
+    seq.start();
+    render();
+  }
+
+  function syncDrumSettings() {
+    if (!engine.ctx) return;
+    const d = state.settings.drums;
+    engine.seq.style = d.style;
+    engine.seq.bpm = d.bpm;
+    engine.seq.fills = d.fills;
+    engine.drumBus.gain.setTargetAtTime(d.vol, engine.ctx.currentTime, 0.02);
+  }
+
+  function setDrum(key, value) {
+    state.settings.drums[key] = value;
+    saveSettings();
+    syncDrumSettings();
+    render();
+  }
+
+  function cycleStyle(dir) {
+    const i = STYLE_ORDER.indexOf(state.settings.drums.style);
+    const style = STYLE_ORDER[(i + dir + STYLE_ORDER.length) % STYLE_ORDER.length];
+    state.settings.drums.style = style;
+    state.settings.drums.bpm = STYLES[style].bpm;
+    saveSettings();
+    syncDrumSettings();
+    render();
+  }
+
+  let taps = [];
+  function tapTempo() {
+    const now = performance.now();
+    if (taps.length && now - taps[taps.length - 1] > 2000) taps = [];
+    taps.push(now);
+    if (taps.length > 5) taps.shift();
+    if (taps.length < 2) return toast('TAP AGAIN');
+    const avg = (taps[taps.length - 1] - taps[0]) / (taps.length - 1);
+    setDrum('bpm', clamp(Math.round(60000 / avg), 50, 200));
   }
 
   // ---------------------------------------------------------------- keyboard
 
-  function active() {
-    return state.settings.on && !!state.videoId;
-  }
+  const active = () => state.settings.on && !!state.videoId;
 
   function consume(e) {
     e.preventDefault();
@@ -277,6 +438,22 @@
       nudge(e.code === 'ArrowLeft' ? -step : step);
       return;
     }
+    if (e.shiftKey && !e.altKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown') && state.selected != null) {
+      consume(e);
+      adjust('pitch', e.code === 'ArrowUp' ? 1 : -1);
+      return;
+    }
+    if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && !e.altKey && state.selected != null) {
+      consume(e);
+      const step = e.shiftKey ? 0.01 : 0.05;
+      adjust('speed', e.code === 'BracketLeft' ? -step : step);
+      return;
+    }
+    if (e.code === 'KeyB' && !e.shiftKey && !e.altKey) {
+      consume(e);
+      if (!e.repeat) toggleDrums();
+      return;
+    }
     if (e.code === 'Escape' && state.playing) {
       consume(e);
       stop();
@@ -291,7 +468,7 @@
     release(pad);
   }
 
-  // Capture on window so we run before YouTube's own 0-9 seek shortcuts.
+  // Capture on window so we run before YouTube's own shortcuts.
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
 
@@ -299,60 +476,138 @@
 
   const CSS = `
     :host { all: initial; }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; margin: 0; }
     .wrap {
-      position: fixed; right: 20px; bottom: 20px; z-index: 2147483647;
-      font: 12px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      color: #eee;
+      position: fixed; right: 18px; bottom: 18px; z-index: 2147483647;
+      font: 10px/1.2 "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: #3a372f; -webkit-font-smoothing: antialiased;
     }
-    .panel {
-      width: 320px; padding: 10px; border-radius: 12px;
-      background: rgba(18, 18, 20, 0.94); border: 1px solid #333;
-      box-shadow: 0 8px 30px rgba(0,0,0,.45);
+
+    /* chassis */
+    .unit {
+      position: relative; width: 340px; padding: 12px 14px 13px;
+      border-radius: 9px;
+      background: linear-gradient(180deg, #d9d4c8 0%, #cdc7ba 55%, #c3bdaf 100%);
+      box-shadow:
+        inset 0 1px 0 rgba(255,255,255,.7),
+        inset 0 -1px 0 rgba(0,0,0,.18),
+        0 2px 0 #8b8578,
+        0 14px 34px rgba(0,0,0,.5);
     }
-    header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-    .title { font-weight: 700; font-size: 13px; letter-spacing: .02em; flex: 1; }
-    .count { color: #999; font-size: 11px; }
-    button, select {
-      font: inherit; color: inherit; background: #2a2a2e; border: 1px solid #3a3a40;
-      border-radius: 6px; padding: 4px 8px; cursor: pointer;
+    .screw {
+      position: absolute; width: 7px; height: 7px; border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #f1eee7, #9d978a 70%);
+      box-shadow: inset 0 0 0 .5px rgba(0,0,0,.35);
     }
-    button:hover, select:hover { background: #34343a; }
-    button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
-    .icon { padding: 2px 8px; }
-    .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+    .screw::after {
+      content: ""; position: absolute; left: 1px; right: 1px; top: 3px; height: 1px;
+      background: rgba(60,56,48,.7); transform: rotate(35deg);
+    }
+    .s1 { left: 5px; top: 5px; } .s2 { right: 5px; top: 5px; }
+    .s3 { left: 5px; bottom: 5px; } .s4 { right: 5px; bottom: 5px; }
+
+    .top { display: flex; align-items: baseline; gap: 8px; margin: 0 4px 8px; }
+    .brand { font-weight: 800; font-size: 12px; letter-spacing: .26em; color: #2e2b25; }
+    .model { font-size: 8.5px; letter-spacing: .16em; color: #78726a; flex: 1; }
+
+    /* LCD */
+    .bezel { padding: 4px; border-radius: 4px; background: #2d2b27; box-shadow: 0 1px 0 rgba(255,255,255,.55); }
+    .lcd {
+      position: relative; padding: 6px 8px 5px; border-radius: 2px;
+      background: #a3b17f;
+      background-image:
+        repeating-linear-gradient(0deg, rgba(0,0,0,.035) 0 1px, transparent 1px 3px),
+        linear-gradient(180deg, #aebb8b, #97a573);
+      box-shadow: inset 0 2px 5px rgba(0,0,0,.35);
+      color: #1c2414;
+      font: 11px/1.42 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      white-space: pre; overflow: hidden;
+    }
+    .lcd .row { display: flex; justify-content: space-between; }
+    .lcd .dim { opacity: .38; }
+    .lcd .beat { letter-spacing: 1px; }
+
+    /* pads */
+    .pads { display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; margin: 11px 0 4px; }
     .pad {
-      --h: 0;
-      position: relative; height: 54px; padding: 4px; border-radius: 8px;
-      display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start;
-      background: #222226; border: 1px solid #333; text-align: left;
-      transition: background .12s, box-shadow .12s, transform .05s;
+      position: relative; height: 50px; padding: 5px 6px; cursor: pointer;
+      border: 0; border-radius: 5px; text-align: left;
+      display: flex; flex-direction: column; justify-content: space-between;
+      background: linear-gradient(180deg, #514e48, #3f3d39);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.1), 0 2px 0 #24221f, 0 3px 5px rgba(0,0,0,.28);
+      font: inherit; color: #bdb6a7;
+      transition: transform .04s, box-shadow .04s, background .08s;
     }
-    .pad .key { font-weight: 700; font-size: 15px; color: #777; }
-    .pad .time { font-size: 10.5px; color: #666; font-variant-numeric: tabular-nums; }
-    .pad.set { background: hsl(var(--h) 45% 20%); border-color: hsl(var(--h) 55% 38%); }
-    .pad.set .key { color: hsl(var(--h) 85% 78%); }
-    .pad.set .time { color: #ccc; }
-    .pad.selected { box-shadow: 0 0 0 2px hsl(var(--h) 80% 65%) inset; }
-    .pad.playing { background: hsl(var(--h) 60% 36%); }
-    .pad.flash { transform: scale(.94); background: hsl(var(--h) 75% 55%); }
-    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }
-    .controls label { display: flex; flex-direction: column; gap: 3px; color: #aaa; font-size: 11px; }
-    .controls select { width: 100%; }
-    .controls .check { flex-direction: row; align-items: center; gap: 6px; grid-column: span 2; color: #ccc; }
-    .actions { display: flex; gap: 6px; margin-top: 8px; }
-    .actions button { flex: 1; }
-    .hint { margin-top: 8px; color: #888; font-size: 10.5px; line-height: 1.45; }
-    kbd { font: inherit; background: #2a2a2e; border: 1px solid #3a3a40; border-radius: 3px; padding: 0 3px; color: #ccc; }
+    .pad:hover { background: linear-gradient(180deg, #57544e, #45433e); }
+    .pad .n { font-weight: 800; font-size: 13px; line-height: 1; color: #a8a293; }
+    .pad .t { font: 9px/1 ui-monospace, "SF Mono", Menlo, monospace; color: #8c8678; }
+    .pad .led {
+      position: absolute; top: 6px; right: 6px; width: 5px; height: 5px; border-radius: 50%;
+      background: #4b3218; box-shadow: inset 0 0 1px rgba(0,0,0,.6);
+    }
+    .pad.set .n { color: #ece6d8; }
+    .pad.set .t { color: #c9c2b2; }
+    .pad.set .led { background: #ffb13d; box-shadow: 0 0 5px 1px rgba(255,170,50,.65); }
+    .pad .mod { min-height: 8px; font: 8px/1 ui-monospace, Menlo, monospace; color: #ffb13d; white-space: nowrap; }
+    .pad.sel { box-shadow: inset 0 0 0 1.5px #e8dcc0, 0 2px 0 #24221f, 0 3px 5px rgba(0,0,0,.28); }
+    .pad.live {
+      background: radial-gradient(ellipse at 50% 70%, rgba(255,176,72,.55), rgba(255,176,72,0) 72%),
+                  linear-gradient(180deg, #5d564b, #4a453d);
+    }
+    .pad.hit { transform: translateY(2px); box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 0 0 #24221f, 0 1px 2px rgba(0,0,0,.3); }
+
+    /* controls */
+    .sect { display: flex; align-items: center; gap: 6px; margin: 10px 2px 5px; }
+    .sect span { font-size: 8px; font-weight: 700; letter-spacing: .2em; color: #6f695f; }
+    .sect::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, rgba(0,0,0,.18), rgba(0,0,0,0)); }
+    .row { display: flex; gap: 5px; align-items: flex-end; }
+    .grp { display: flex; flex-direction: column; gap: 3px; align-items: center; }
+    .grp > label { font-size: 7.5px; font-weight: 700; letter-spacing: .16em; color: #6f695f; }
+    .pair { display: flex; gap: 2px; }
+    .spacer { flex: 1; }
+
+    .key {
+      height: 21px; min-width: 24px; padding: 0 6px; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      border: 1px solid #958f82; border-radius: 3px;
+      background: linear-gradient(180deg, #f3f0e9, #ddd8cc);
+      box-shadow: 0 1px 0 #857f72, inset 0 1px 0 #fff;
+      font: 700 8.5px/1 "Helvetica Neue", Helvetica, Arial, sans-serif; letter-spacing: .08em; color: #3a372f;
+    }
+    .key:hover { background: linear-gradient(180deg, #f7f5ef, #e3dfd4); }
+    .key:active, .key.down { transform: translateY(1px); box-shadow: 0 0 0 #857f72, inset 0 1px 2px rgba(0,0,0,.15); }
+    .key.dark { background: linear-gradient(180deg, #4d4a44, #3b3935); border-color: #2a2825; color: #e6e0d2; box-shadow: 0 1px 0 #1e1c1a, inset 0 1px 0 rgba(255,255,255,.12); }
+    .key.dark:hover { background: linear-gradient(180deg, #57534c, #43403b); }
+    .key:focus-visible, .fader:focus-visible { outline: 2px solid #c9771a; outline-offset: 1px; }
+    .key .lamp { width: 5px; height: 5px; border-radius: 50%; background: #5a2a20; box-shadow: inset 0 0 1px rgba(0,0,0,.6); }
+    .key .lamp.on { background: #ff4b33; box-shadow: 0 0 4px 1px rgba(255,75,51,.7); }
+    .key .lamp.green.on { background: #6bff5a; box-shadow: 0 0 4px 1px rgba(90,255,80,.6); }
+    .key .lamp.amber.on { background: #ffb13d; box-shadow: 0 0 4px 1px rgba(255,170,50,.65); }
+
+    .fader { -webkit-appearance: none; appearance: none; width: 64px; height: 21px; background: transparent; cursor: pointer; }
+    .fader::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: #2d2b27; box-shadow: 0 1px 0 rgba(255,255,255,.5); }
+    .fader::-moz-range-track { height: 4px; border-radius: 2px; background: #2d2b27; box-shadow: 0 1px 0 rgba(255,255,255,.5); }
+    .fader::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 18px; margin-top: -7px; border-radius: 2px; border: 1px solid #6e695f; background: linear-gradient(180deg, #f3f0e9 0 45%, #3a372f 45% 55%, #ddd8cc 55%); }
+    .fader::-moz-range-thumb { width: 10px; height: 18px; border-radius: 2px; border: 1px solid #6e695f; background: linear-gradient(180deg, #f3f0e9 0 45%, #3a372f 45% 55%, #ddd8cc 55%); }
+
+    .foot { margin-top: 9px; font-size: 8px; letter-spacing: .05em; color: #6f695f; line-height: 1.5; }
+    .foot b { color: #3a372f; }
+
+    /* off state */
     .pill {
-      display: flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px;
-      background: rgba(18, 18, 20, 0.9); border: 1px solid #333; box-shadow: 0 4px 16px rgba(0,0,0,.4);
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 11px; cursor: pointer;
+      border: 1px solid #958f82; border-radius: 5px;
+      background: linear-gradient(180deg, #d9d4c8, #c3bdaf);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.7), 0 2px 0 #8b8578, 0 6px 16px rgba(0,0,0,.4);
+      font: 800 9.5px/1 "Helvetica Neue", Helvetica, Arial, sans-serif; letter-spacing: .24em; color: #2e2b25;
     }
-    .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: #666; }
+    .pill .lamp { width: 6px; height: 6px; border-radius: 50%; background: #5a2a20; }
+
     .toast {
       position: absolute; right: 0; bottom: calc(100% + 8px); white-space: nowrap;
-      background: #111; border: 1px solid #444; padding: 6px 10px; border-radius: 6px;
-      opacity: 0; transition: opacity .2s; pointer-events: none;
+      padding: 5px 8px; border-radius: 3px; background: #2d2b27; color: #c8d6a2;
+      font: 10px/1 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em;
+      opacity: 0; transition: opacity .18s; pointer-events: none;
     }
     .toast.show { opacity: 1; }
   `;
@@ -366,72 +621,98 @@
       else if (k === 'text') node.textContent = v;
       else node.setAttribute(k, v);
     }
-    for (const c of children) node.append(c);
+    for (const c of children) if (c != null) node.append(c);
     return node;
   }
+
+  const key = (act, label, title, extra = {}) =>
+    el('button', { class: `key ${extra.class || ''}`.trim(), 'data-act': act, title, type: 'button' }, [
+      extra.lamp ? el('span', { class: `lamp ${extra.lamp}`, 'data-lamp': act }) : null,
+      label,
+    ]);
+
+  const group = (label, children) => el('div', { class: 'grp' }, [el('div', { class: 'pair' }, children), el('label', { text: label })]);
 
   function buildUI() {
     host = document.createElement('chop-pads');
     root = host.attachShadow({ mode: 'open' });
     root.append(el('style', { text: CSS }));
 
-    const pads = PADS.map((p, i) => {
-      const b = el('button', { class: 'pad', 'data-pad': p, title: '' }, [
-        el('span', { class: 'key', text: p }),
-        el('span', { class: 'time', text: '—' }),
-      ]);
-      b.style.setProperty('--h', HUES[i]);
-      return b;
-    });
-
-    const modeSel = el(
-      'select',
-      { 'data-ctl': 'mode' },
-      Object.entries(MODES).map(([v, label]) => el('option', { value: v, text: label }))
+    const pads = PADS.map((p) =>
+      el('button', { class: 'pad', 'data-pad': p, type: 'button' }, [
+        el('span', { class: 'n', text: p }),
+        el('span', { class: 'mod', text: '' }),
+        el('span', { class: 't', text: '' }),
+        el('span', { class: 'led' }),
+      ])
     );
-    const rateSel = el(
-      'select',
-      { 'data-ctl': 'rate' },
-      RATES.map((r) => el('option', { value: String(r), text: `${r}×` }))
-    );
-    const pitchBox = el('input', { type: 'checkbox', 'data-ctl': 'keepPitch' });
 
-    const panel = el('div', { class: 'panel' }, [
-      el('header', {}, [
-        el('span', { class: 'title', text: 'Chop Pads' }),
-        el('span', { class: 'count' }),
-        el('button', { class: 'icon', 'data-act': 'off', title: 'Turn pads off (YouTube keys work again)', text: '✕' }),
+    const lcd = el('div', { class: 'lcd' }, [
+      el('div', { class: 'row' }, [el('span', { 'data-lcd': 'l1' }), el('span', { 'data-lcd': 'r1' })]),
+      el('div', { class: 'row' }, [el('span', { 'data-lcd': 'l2' }), el('span', { 'data-lcd': 'r2' })]),
+      el('div', { class: 'row' }, [el('span', { 'data-lcd': 'l3' }), el('span', { class: 'beat', 'data-lcd': 'r3' })]),
+    ]);
+
+    const vol = el('input', { class: 'fader', type: 'range', min: '0', max: '1.2', step: '0.01', title: 'Drum volume' });
+
+    const unit = el('div', { class: 'unit' }, [
+      el('span', { class: 'screw s1' }), el('span', { class: 'screw s2' }),
+      el('span', { class: 'screw s3' }), el('span', { class: 'screw s4' }),
+      el('div', { class: 'top' }, [
+        el('span', { class: 'brand', text: 'CHOP PADS' }),
+        el('span', { class: 'model', text: 'CP-10 · SAMPLE CHOPPER' }),
+        key('off', 'OFF', 'Turn the pads off (YouTube keys work again)'),
       ]),
-      el('div', { class: 'grid' }, pads),
-      el('div', { class: 'controls' }, [
-        el('label', {}, ['Mode', modeSel]),
-        el('label', {}, ['Speed', rateSel]),
-        el('label', { class: 'check' }, [pitchBox, 'Keep pitch when changing speed']),
+      el('div', { class: 'bezel' }, [lcd]),
+      el('div', { class: 'pads' }, pads),
+
+      el('div', { class: 'sect' }, [el('span', { text: 'CHOP' })]),
+      el('div', { class: 'row' }, [
+        group('SPEED', [key('spd-', '−', 'Slower  ( [ )'), key('spd+', '+', 'Faster  ( ] )')]),
+        group('PITCH', [key('pit-', '−', 'Pitch down a semitone  (Shift+↓)'), key('pit+', '+', 'Pitch up a semitone  (Shift+↑)')]),
+        group('RESET', [key('reset', '0', 'Reset this chop to normal speed and pitch')]),
+        el('div', { class: 'spacer' }),
+        group('MODE', [key('mode', 'MODE', 'One-shot → Hold → Jump')]),
+        group('TAPE', [key('tape', '', 'Tape: speed also changes pitch, like a record', { lamp: 'amber' })]),
       ]),
-      el('div', { class: 'actions' }, [
-        el('button', { 'data-act': 'copy', text: 'Copy link' }),
-        el('button', { 'data-act': 'paste', text: 'Paste' }),
-        el('button', { 'data-act': 'clear', text: 'Clear all' }),
+
+      el('div', { class: 'sect' }, [el('span', { text: 'DRUMS' })]),
+      el('div', { class: 'row' }, [
+        group('PLAY', [key('drums', '', 'Start / stop the drums  (B)', { class: 'dark', lamp: 'green' })]),
+        group('STYLE', [key('style-', '◀', 'Previous style'), key('style+', '▶', 'Next style')]),
+        group('BPM', [key('bpm-', '−', 'Slower'), key('bpm+', '+', 'Faster'), key('tap', 'TAP', 'Tap the tempo')]),
+        group('FILL', [key('fills', '', 'Drum fill every 4 bars', { lamp: 'amber' })]),
+        el('div', { class: 'spacer' }),
+        el('div', { class: 'grp' }, [vol, el('label', { text: 'LEVEL' })]),
+      ]),
+
+      el('div', { class: 'sect' }, [el('span', { text: 'SET' })]),
+      el('div', { class: 'row' }, [
+        key('copy', 'COPY LINK', 'Copy a link that loads these chops'),
+        key('paste', 'PASTE', 'Load chops from a link or list'),
+        el('div', { class: 'spacer' }),
+        key('clear', 'CLEAR ALL', 'Remove every chop on this video'),
+      ]),
+      el('div', { class: 'foot' }, [
+        el('div', {}, [el('b', { text: '0–9' }), ' PLAY   ', el('b', { text: 'SHIFT+0–9' }), ' SET   ', el('b', { text: 'SHIFT+← →' }), ' NUDGE']),
+        el('div', {}, [el('b', { text: 'SHIFT+↑ ↓' }), ' PITCH   ', el('b', { text: '[ ]' }), ' SPEED   ', el('b', { text: 'B' }), ' DRUMS   ', el('b', { text: 'RIGHT-CLICK' }), ' CLEAR']),
       ]),
     ]);
-    const kbd = (t) => el('kbd', { text: t });
-    const hint = el('div', { class: 'hint' }, [
-      kbd('0-9'), ' play · ', kbd('Shift'), '+', kbd('0-9'), ' set · ',
-      kbd('Shift'), '+', kbd('←'), '/', kbd('→'), ' nudge · ', kbd('Esc'), ' stop · right-click a pad to clear',
-    ]);
-    panel.append(hint);
 
-    const pill = el('button', { class: 'pill', 'data-act': 'on', title: 'Turn Chop Pads on' }, [
-      el('span', { class: 'dot' }),
-      'Chop Pads',
+    const pill = el('button', { class: 'pill', 'data-act': 'on', title: 'Turn Chop Pads on', type: 'button' }, [
+      el('span', { class: 'lamp' }),
+      'CHOP PADS',
     ]);
     const toastEl = el('div', { class: 'toast' });
-    const wrap = el('div', { class: 'wrap' }, [panel, pill, toastEl]);
+    const wrap = el('div', { class: 'wrap' }, [unit, pill, toastEl]);
     root.append(wrap);
 
-    ui = { wrap, panel, pill, pads, modeSel, rateSel, pitchBox, toastEl, count: panel.querySelector('.count') };
+    const lcdField = {};
+    for (const n of lcd.querySelectorAll('[data-lcd]')) lcdField[n.dataset.lcd] = n;
+    const lamps = {};
+    for (const n of unit.querySelectorAll('[data-lamp]')) lamps[n.dataset.lamp] = n;
+    ui = { wrap, unit, pill, pads, toastEl, lcd: lcdField, lamps, vol };
 
-    // Pads: mouse support.
     for (const b of pads) {
       const pad = b.dataset.pad;
       b.addEventListener('mousedown', (e) => {
@@ -448,41 +729,74 @@
       });
     }
 
-    modeSel.addEventListener('change', () => updateSetting('mode', modeSel.value));
-    rateSel.addEventListener('change', () => updateSetting('rate', parseFloat(rateSel.value)));
-    pitchBox.addEventListener('change', () => updateSetting('keepPitch', pitchBox.checked));
-    // Don't let the selects keep focus, or 0-9 would be eaten as "typing".
-    for (const s of [modeSel, rateSel, pitchBox]) s.addEventListener('change', () => s.blur());
+    // Keys on the panel shouldn't steal focus, or 0-9 would stop reaching us.
+    unit.addEventListener('mousedown', (e) => {
+      if (e.target.closest('.key')) e.preventDefault();
+    });
+    vol.addEventListener('input', () => setDrum('vol', parseFloat(vol.value)));
+    vol.addEventListener('change', () => vol.blur());
 
-    wrap.addEventListener('click', async (e) => {
+    wrap.addEventListener('click', (e) => {
       const act = e.target.closest('[data-act]')?.dataset.act;
-      if (!act) return;
-      if (act === 'off') setOn(false);
-      else if (act === 'on') setOn(true);
-      else if (act === 'copy') {
-        if (!Object.keys(state.cues).length) return toast('Set some chops first');
-        copyText(shareLink());
-      } else if (act === 'paste') {
-        const text = window.prompt('Paste a Chop Pads link or chop list (e.g. 1:12.5,2:30):');
+      if (act) onAction(act);
+    });
+
+    mountHost();
+  }
+
+  function onAction(act) {
+    const d = state.settings.drums;
+    switch (act) {
+      case 'off': return setOn(false);
+      case 'on': return setOn(true);
+      case 'spd-': return adjust('speed', -0.05);
+      case 'spd+': return adjust('speed', 0.05);
+      case 'pit-': return adjust('pitch', -1);
+      case 'pit+': return adjust('pitch', 1);
+      case 'reset': return adjust('reset');
+      case 'mode': {
+        state.settings.mode = MODES[(MODES.indexOf(state.settings.mode) + 1) % MODES.length];
+        saveSettings();
+        return render();
+      }
+      case 'tape': {
+        state.settings.tape = !state.settings.tape;
+        saveSettings();
+        const video = getVideo();
+        if (video) video.preservesPitch = !state.settings.tape;
+        return render();
+      }
+      case 'drums': return toggleDrums();
+      case 'style-': return cycleStyle(-1);
+      case 'style+': return cycleStyle(1);
+      case 'bpm-': return setDrum('bpm', clamp(d.bpm - 1, 50, 200));
+      case 'bpm+': return setDrum('bpm', clamp(d.bpm + 1, 50, 200));
+      case 'tap': return tapTempo();
+      case 'fills': return setDrum('fills', !d.fills);
+      case 'copy':
+        if (!Object.keys(state.cues).length) return toast('NO CHOPS YET');
+        return copyText(shareLink());
+      case 'paste': {
+        const text = window.prompt('Paste a Chop Pads link or chop list (e.g. 1:12.5,2:30:1.1:-2):');
         if (text == null) return;
         const cues = decodeCues(text);
-        if (!Object.keys(cues).length) return toast('No chops found in that text');
+        const n = Object.keys(cues).length;
+        if (!n) return toast('NO CHOPS IN THAT TEXT');
         state.cues = cues;
         saveCues();
         render();
-        toast(`Loaded ${Object.keys(cues).length} chops`);
-      } else if (act === 'clear') {
+        return toast(`LOADED ${n} CHOPS`);
+      }
+      case 'clear': {
         if (!Object.keys(state.cues).length) return;
         if (!window.confirm('Clear all chops for this video?')) return;
         state.cues = {};
         state.selected = null;
         state.playing = null;
         saveCues();
-        render();
+        return render();
       }
-    });
-
-    mountHost();
+    }
   }
 
   // Fullscreen only renders the fullscreen element's subtree, so follow it there.
@@ -498,65 +812,86 @@
     ui.toastEl.textContent = msg;
     ui.toastEl.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => ui.toastEl.classList.remove('show'), 1600);
+    toastTimer = setTimeout(() => ui.toastEl.classList.remove('show'), 1500);
   }
 
   function flash(pad) {
     const b = ui?.pads[PADS.indexOf(pad)];
     if (!b) return;
-    b.classList.add('flash');
-    setTimeout(() => b.classList.remove('flash'), 90);
+    b.classList.add('hit');
+    setTimeout(() => b.classList.remove('hit'), 90);
   }
 
-  let lastActive = null;
-  function updateActivePad(video) {
+  // Per-frame bits: the lit pad and the beat counter.
+  let lastLive;
+  let lastBeat;
+  function updateLive(video) {
     if (!ui || !active()) return;
-    let current = null;
-    if (video && !video.paused) {
-      if (state.playing) current = state.playing.pad;
-      else {
-        // In jump mode, light up whichever chop the playhead is inside.
-        const t = video.currentTime;
-        let best = -1;
-        for (const p of PADS) {
-          const c = state.cues[p];
-          if (c != null && c <= t + 0.001 && c > best) {
-            best = c;
-            current = p;
-          }
-        }
-      }
+    const live = soundingPad(video);
+    if (live !== lastLive) {
+      lastLive = live;
+      ui.pads.forEach((b) => b.classList.toggle('live', b.dataset.pad === live));
     }
-    if (current === lastActive) return;
-    lastActive = current;
-    ui.pads.forEach((b) => b.classList.toggle('playing', b.dataset.pad === current));
+    const seq = engine.seq;
+    const step = seq?.playing ? seq.currentStep() : -1;
+    const beatText = step < 0 ? '' : [0, 1, 2, 3].map((b) => (Math.floor(step / 4) === b ? '■' : '□')).join('');
+    if (beatText !== lastBeat) {
+      lastBeat = beatText;
+      ui.lcd.r3.textContent = beatText;
+    }
   }
 
   function render() {
     if (!ui) return;
-    const visible = !!state.videoId;
-    host.style.display = visible ? '' : 'none';
-    ui.panel.style.display = state.settings.on ? '' : 'none';
+    host.style.display = state.videoId ? '' : 'none';
+    ui.unit.style.display = state.settings.on ? '' : 'none';
     ui.pill.style.display = state.settings.on ? 'none' : '';
 
     ui.pads.forEach((b) => {
       const p = b.dataset.pad;
-      const t = state.cues[p];
-      b.classList.toggle('set', t != null);
-      b.classList.toggle('selected', p === state.selected);
-      b.querySelector('.time').textContent = t != null ? fmt(t) : 'empty';
-      b.title = t != null ? `Chop ${p} at ${fmt(t)} — click to play, Shift+click to move, right-click to clear` : `Empty — press ${p} or click to set at the current time`;
+      const c = state.cues[p];
+      b.classList.toggle('set', !!c);
+      b.classList.toggle('sel', p === state.selected);
+      b.querySelector('.t').textContent = c ? fmt(c.t) : '';
+      const mods = c ? [c.speed !== 1 ? `${c.speed}x` : '', c.pitch ? fmtPitch(c.pitch).trim() : ''].filter(Boolean).join(' ') : '';
+      b.querySelector('.mod').textContent = mods;
+      b.title = c
+        ? `Chop ${p} at ${fmt(c.t)} — click to play, Shift+click to move, right-click to clear`
+        : `Empty — press ${p} or click to chop at the current time`;
     });
-    const n = Object.keys(state.cues).length;
-    ui.count.textContent = n ? `${n}/10 chops` : '';
-    ui.modeSel.value = state.settings.mode;
-    ui.rateSel.value = String(state.settings.rate);
-    ui.pitchBox.checked = state.settings.keepPitch;
-    lastActive = undefined;
+
+    // LCD
+    const sel = state.selected;
+    const c = state.cues[sel];
+    const L = ui.lcd;
+    if (c) {
+      L.l1.textContent = `PAD ${sel}  ${fmt(c.t)}`;
+      L.l2.textContent = `SPD ${fmtSpeed(c.speed)}  PIT ${fmtPitch(c.pitch)}st`;
+    } else {
+      const n = Object.keys(state.cues).length;
+      L.l1.textContent = n ? `${n} CHOP${n > 1 ? 'S' : ''} SET` : 'PRESS 0-9 TO CHOP';
+      L.l2.textContent = n ? 'PRESS A PAD TO EDIT' : 'SHIFT+0-9 MOVES A CHOP';
+    }
+    L.r1.textContent = MODE_LABEL[state.settings.mode];
+    L.r2.textContent = state.settings.tape ? 'TAPE' : '';
+    const d = state.settings.drums;
+    const playing = engine.seq?.playing;
+    L.l3.textContent = state.drumsLoading
+      ? 'LOADING KIT…'
+      : `${playing ? '▶' : '■'} ${STYLES[d.style].name.padEnd(9)} ${String(d.bpm).padStart(3)}BPM`;
+    L.l3.classList.toggle('dim', !playing && !state.drumsLoading);
+
+    ui.lamps.tape?.classList.toggle('on', state.settings.tape);
+    ui.lamps.drums?.classList.toggle('on', !!playing);
+    ui.lamps.fills?.classList.toggle('on', d.fills);
+    ui.vol.value = String(d.vol);
+
+    lastLive = undefined;
+    lastBeat = undefined;
     renderMarkers();
   }
 
-  // Coloured chop markers on YouTube's progress bar.
+  // Chop markers on YouTube's progress bar.
   let markerLayer;
   function renderMarkers() {
     const bar = document.querySelector('#movie_player .ytp-progress-bar');
@@ -565,47 +900,40 @@
     if (!markerLayer || !bar.contains(markerLayer)) {
       markerLayer = document.createElement('div');
       markerLayer.className = 'chop-pads-markers';
-      Object.assign(markerLayer.style, {
-        position: 'absolute', inset: '0', pointerEvents: 'none', zIndex: '40',
-      });
+      Object.assign(markerLayer.style, { position: 'absolute', inset: '0', pointerEvents: 'none', zIndex: '40' });
       bar.append(markerLayer);
     }
     markerLayer.replaceChildren();
     const dur = video.duration;
     if (!active() || !isFinite(dur) || dur <= 0) return;
-    PADS.forEach((p, i) => {
-      const t = state.cues[p];
-      if (t == null) return;
+    for (const p of PADS) {
+      const c = state.cues[p];
+      if (!c) continue;
       const m = document.createElement('div');
-      const color = `hsl(${HUES[i]} 85% 62%)`;
+      const color = p === state.selected ? '#fff2d6' : '#ffb13d';
       Object.assign(m.style, {
-        position: 'absolute', left: `${(t / dur) * 100}%`, top: '-3px', bottom: '-3px',
-        width: '2px', background: color, transform: 'translateX(-1px)',
+        position: 'absolute', left: `${(c.t / dur) * 100}%`, top: '-3px', bottom: '-3px',
+        width: '2px', background: color, transform: 'translateX(-1px)', boxShadow: '0 0 2px rgba(0,0,0,.6)',
       });
       const label = document.createElement('span');
       label.textContent = p;
       Object.assign(label.style, {
         position: 'absolute', bottom: '100%', left: '50%', transform: 'translateX(-50%)',
-        font: '700 10px system-ui, sans-serif', color, textShadow: '0 0 3px #000',
+        font: '700 10px ui-monospace, Menlo, monospace', color, textShadow: '0 0 3px #000',
       });
       m.append(label);
       markerLayer.append(m);
-    });
+    }
   }
 
   // ---------------------------------------------------------------- state changes
 
-  function updateSetting(key, value) {
-    state.settings[key] = value;
-    saveSettings();
-    const video = getVideo();
-    if (video && (key === 'rate' || key === 'keepPitch')) applyPlaybackSettings(video);
-    render();
-  }
-
   function setOn(on) {
     state.settings.on = on;
-    if (!on) state.playing = null;
+    if (!on) {
+      state.playing = null;
+      engine.seq?.stop();
+    }
     saveSettings();
     render();
   }
@@ -623,14 +951,14 @@
     if (token !== loadToken) return;
     state.cues = cues;
 
-    // Shared link: https://www.youtube.com/watch?v=ID#chops=1:12.5,2:30
+    // Shared link: https://www.youtube.com/watch?v=ID#chops=1:12.5,2:30:1.1:-2
     if (id && /chops=/.test(location.hash)) {
       const shared = decodeCues(location.hash);
       const n = Object.keys(shared).length;
       if (n && (!Object.keys(cues).length || window.confirm(`Load ${n} shared chops? This replaces your chops for this video.`))) {
         state.cues = shared;
         saveCues();
-        toast(`Loaded ${n} shared chops`);
+        toast(`LOADED ${n} SHARED CHOPS`);
       }
     }
     render();
@@ -646,37 +974,47 @@
     }
     if (markerLayer && !markerLayer.isConnected) renderMarkers();
   }, 1000);
+  document.addEventListener('loadedmetadata', (e) => e.target === getVideo() && renderMarkers(), true);
   document.addEventListener(
-    'loadedmetadata',
-    (e) => e.target === getVideo() && renderMarkers(),
+    'pause',
+    (e) => {
+      if (e.target === getVideo()) state.playing = null;
+    },
     true
   );
-  // If the user pauses from YouTube's own controls, forget the sounding chop.
-  document.addEventListener('pause', (e) => {
-    if (e.target === getVideo()) state.playing = null;
-  }, true);
+  document.addEventListener(
+    'seeked',
+    (e) => {
+      const video = getVideo();
+      if (e.target !== video || performance.now() - lastOwnSeek < 1500) return;
+      state.playing = null;
+      restoreNormalSound(video);
+    },
+    true
+  );
 
   // Messages from the toolbar popup / keyboard command.
   api.runtime.onMessage.addListener((msg) => {
     if (msg?.type === 'toggle') setOn(!state.settings.on);
     if (msg?.type === 'toggle' || msg?.type === 'status') {
-      return Promise.resolve({
-        on: state.settings.on,
-        videoId: state.videoId,
-        chops: Object.keys(state.cues).length,
-      });
+      return Promise.resolve({ on: state.settings.on, videoId: state.videoId, chops: Object.keys(state.cues).length });
     }
   });
 
   // Settings can change from another tab.
   api.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && changes.settings) {
-      state.settings = { ...DEFAULT_SETTINGS, ...changes.settings.newValue };
+    if (area === 'local' && changes.settings?.newValue) {
+      const s = changes.settings.newValue;
+      state.settings = { ...state.settings, ...s, drums: { ...state.settings.drums, ...(s.drums || {}) } };
+      syncDrumSettings();
       render();
     }
   });
 
   // ---------------------------------------------------------------- start
+
+  // Handle for the local test page (content-script globals aren't visible to YouTube).
+  globalThis.ChopPads.debug = { engine, state };
 
   (async () => {
     await loadSettings();

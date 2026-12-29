@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Chop Pads",
-  "version": "0.1.0",
-  "description": "Chop up any YouTube video and play the chops from your 0-9 keys, like a sampler.",
+  "version": "0.2.0",
+  "description": "Chop up any YouTube video, play the chops from your 0-9 keys with their own speed and pitch, over real sampled drums.",
   "icons": {
     "48": "icons/icon.svg",
     "96": "icons/icon.svg"
@@ -47,9 +47,14 @@
         "*://m.youtube.com/*"
       ],
       "js": [
+        "patterns.js",
+        "audio.js",
         "content.js"
       ],
       "run_at": "document_idle"
     }
+  ],
+  "web_accessible_resources": [
+    "drums/*.ogg"
   ]
 }
