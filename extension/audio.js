@@ -319,8 +319,61 @@
       const source = ctx.createMediaElementSource(video);
       source.connect(this.dry);
       source.connect(this.shifter.input);
+      this.source = source;
       this.routed = video;
+      if (this.tap) source.connect(this.tap);
       return true;
+    }
+
+    /** Mute / unmute what reaches the speakers (exports record silently). */
+    setMonitor(on) {
+      this.master.gain.setTargetAtTime(on ? 1 : 0, this.ctx.currentTime, 0.01);
+    }
+
+    /*
+     * Recording the raw video sound (before pitch shifting). Each block also
+     * stores the video's clock, so a recording can be lined up with media time.
+     */
+    startCapture(video) {
+      this.routeVideo(video);
+      const ctx = this.ctx;
+      if (!this.tap) {
+        const tap = ctx.createScriptProcessor(4096, 2, 2);
+        tap.channelCount = 2;
+        tap.channelCountMode = 'explicit';
+        const sink = ctx.createGain();
+        sink.gain.value = 0;
+        tap.connect(sink).connect(ctx.destination);
+        tap.onaudioprocess = (e) => {
+          const cap = this.capture;
+          if (!cap) return;
+          const ib = e.inputBuffer;
+          cap.left.push(ib.getChannelData(0).slice());
+          cap.right.push((ib.numberOfChannels > 1 ? ib.getChannelData(1) : ib.getChannelData(0)).slice());
+          cap.samples += ib.length;
+          const v = this.routed;
+          if (v && !v.paused && !v.seeking) cap.marks.push([cap.samples, v.currentTime]);
+        };
+        this.source.connect(tap);
+        this.tap = tap;
+      }
+      this.capture = { left: [], right: [], marks: [], samples: 0 };
+    }
+
+    stopCapture() {
+      const cap = this.capture;
+      this.capture = null;
+      if (!cap) return null;
+      const join = (chunks) => {
+        const out = new Float32Array(cap.samples);
+        let o = 0;
+        for (const c of chunks) {
+          out.set(c, o);
+          o += c.length;
+        }
+        return out;
+      };
+      return { left: join(cap.left), right: join(cap.right), marks: cap.marks, sampleRate: this.ctx.sampleRate };
     }
 
     setVideoPitch(semitones) {

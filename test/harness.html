@@ -21,7 +21,7 @@
   <input id="search" placeholder="typing here should not trigger pads">
   <script>
     // python's http.server has no Range support, so load the clip as a blob to keep it seekable.
-    fetch('/test/sample.mp4').then((r) => r.blob()).then((b) => {
+    fetch(new URLSearchParams(location.search).get('src') || '/test/sample.mp4').then((r) => r.blob()).then((b) => {
       document.querySelector('video').src = URL.createObjectURL(b);
     });
 
@@ -53,6 +53,8 @@
   </script>
   <script src="/extension/patterns.js"></script>
   <script src="/extension/audio.js"></script>
+  <script src="/extension/export.js"></script>
   <script src="/extension/content.js"></script>
+  <script src="/test/export-check.js"></script>
 </body>
 </html>

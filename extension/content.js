@@ -20,6 +20,7 @@
   const api = globalThis.browser ?? globalThis.chrome;
   const { STYLES, STYLE_ORDER } = globalThis.ChopPads.patterns;
   const { Engine } = globalThis.ChopPads.audio;
+  const { wav24, zip } = globalThis.ChopPads.exporter;
 
   const PADS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
   const MODES = ['oneshot', 'hold', 'jump'];
@@ -43,6 +44,7 @@
     playing: null, // { pad, start, end } while a one-shot / hold chop is sounding
     settings: structuredClone(DEFAULT_SETTINGS),
     drumsLoading: false,
+    exporting: null, // { i, n, pad, cancel } while recording chops to WAV
   };
 
   const engine = new Engine((path) => api.runtime.getURL(path));
@@ -413,6 +415,231 @@
     setDrum('bpm', clamp(Math.round(60000 / avg), 50, 200));
   }
 
+  // ---------------------------------------------------------------- export
+  /*
+   * Records every chop to its own WAV (original speed and pitch, 24-bit) and
+   * downloads them in one ZIP with a notes file. Recording happens in real time,
+   * silently: the video plays each chop while its sound is captured.
+   */
+  const EXPORT_MAX_SECONDS = 16;
+  const PRE_ROLL = 0.4;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function canReadAudio(video) {
+    const src = video.currentSrc || '';
+    return src.startsWith('blob:') || src.startsWith(location.origin);
+  }
+
+  function seekTo(video, t) {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        video.removeEventListener('seeked', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 5000);
+      video.addEventListener('seeked', done);
+      lastOwnSeek = performance.now();
+      video.currentTime = t;
+    });
+  }
+
+  const adShowing = () => !!document.querySelector('#movie_player.ad-showing');
+
+  /** Plays [start, end) and returns that stretch of audio, lined up to media time. */
+  async function recordSegment(video, start, end, opts) {
+    // The video keeps playing (silently) between chops: Firefox only lets a page
+    // start playback right after a click, so we never pause until the end.
+    await seekTo(video, Math.max(0, start - PRE_ROLL));
+    if (video.paused) {
+      try {
+        await video.play();
+      } catch {
+        throw new Error('Firefox blocked playback, click EXPORT again');
+      }
+    }
+    engine.startCapture(video);
+    const deadline = performance.now() + ((end - start + PRE_ROLL) * 1000 + 10000);
+    while (video.currentTime < end + 0.2 && !video.ended) {
+      if (state.exporting?.cancel) break;
+      if (adShowing()) throw new Error('An ad started playing');
+      if (performance.now() > deadline) throw new Error('Playback stalled');
+      await sleep(40);
+    }
+    const cap = engine.stopCapture();
+    if (state.exporting?.cancel) return null;
+
+    // Each mark is [samples recorded so far, video clock at that moment].
+    const sr = cap.sampleRate;
+    const offs = cap.marks
+      .filter(([, t]) => t > start - PRE_ROLL + 0.15 && t <= end + 0.2)
+      .map(([n, t]) => n - sr * t)
+      .sort((a, b) => a - b);
+    if (offs.length < 3) throw new Error('Could not line up the recording');
+    const offset = offs[Math.floor(offs.length / 2)];
+    // Firefox reports the video clock as what you hear, which trails the audio the
+    // recorder receives by the output latency (measured: 19.6 ms vs 19.9 reported).
+    const latency = /Firefox\//.test(navigator.userAgent) ? engine.ctx.outputLatency || 0 : 0;
+    let s0 = Math.round(offset + sr * (start - latency));
+
+    // Start exactly on the hit: snap to the sharpest attack within ±30 ms.
+    if (opts.snap) s0 = snapToAttack(cap, s0, Math.round(sr * 0.03));
+
+    const len = Math.max(1, Math.round(sr * (end - start)));
+    const take = (ch) => {
+      const out = new Float32Array(len);
+      for (let i = 0; i < len; i++) out[i] = ch[s0 + i] ?? 0;
+      const fadeIn = Math.min(48, len);
+      const fadeOut = Math.min(Math.round(sr * 0.008), len);
+      for (let i = 0; i < fadeIn; i++) out[i] *= i / fadeIn;
+      for (let i = 0; i < fadeOut; i++) out[len - 1 - i] *= i / fadeOut;
+      return out;
+    };
+    return { channels: [take(cap.left), take(cap.right)], sampleRate: sr };
+  }
+
+  function snapToAttack(cap, s0, radius) {
+    const frame = 64;
+    const energy = (i) => {
+      let e = 0;
+      for (let k = i; k < i + frame; k++) {
+        const l = cap.left[k] ?? 0;
+        const r = cap.right[k] ?? 0;
+        e += l * l + r * r;
+      }
+      return e;
+    };
+    let best = s0;
+    let bestRise = 0;
+    const rises = [];
+    for (let i = s0 - radius; i <= s0 + radius; i += frame / 4) {
+      const rise = energy(i) - energy(i - frame);
+      rises.push(Math.abs(rise));
+      if (rise > bestRise) {
+        bestRise = rise;
+        best = i;
+      }
+    }
+    rises.sort((a, b) => a - b);
+    const typical = rises[Math.floor(rises.length / 2)] || 0;
+    return bestRise > typical * 4 && bestRise > 1e-4 ? best : s0;
+  }
+
+  const safeName = (s) =>
+    s.normalize('NFKC').replace(/ - YouTube$/, '').replace(/[^\p{L}\p{N} ()&'.,_-]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'video';
+
+  const fileTime = (t) => {
+    const m = Math.floor(t / 60);
+    return `${m}m${(t - m * 60).toFixed(2).padStart(5, '0')}s`;
+  };
+
+  async function exportChops(opts = { snap: true }) {
+    const video = getVideo();
+    if (state.exporting) {
+      state.exporting.cancel = true;
+      return;
+    }
+    const pads = PADS.filter((p) => state.cues[p]);
+    if (!video || !pads.length) return toast('NO CHOPS TO EXPORT');
+    if (!canReadAudio(video)) return toast('CAN’T RECORD THIS VIDEO');
+    if (adShowing()) return toast('WAIT FOR THE AD TO END');
+
+    const saved = { t: video.currentTime, paused: video.paused, rate: video.playbackRate, muted: video.muted, vol: video.volume, pp: video.preservesPitch };
+    engine.ensure();
+    engine.routeVideo(video);
+    engine.setMonitor(false);
+    // Start playback now, while we still have the click: later play() calls can be blocked.
+    video.muted = false;
+    video.playbackRate = 1;
+    const started = video.paused ? video.play() : null;
+    if (started && started.catch) started.catch(() => {});
+    engine.seq.stop();
+    clearTimeout(stopTimer);
+    state.playing = null;
+    state.exporting = { i: 0, n: pads.length, pad: null, cancel: false };
+    render();
+
+    const title = safeName(document.title);
+    const files = [];
+    const rows = [];
+    let error = null;
+    try {
+      engine.setVideoPitch(0);
+      video.volume = 1;
+      for (const pad of pads) {
+        const cue = state.cues[pad];
+        const end = Math.min(nextCueAfter(cue.t), cue.t + EXPORT_MAX_SECONDS, isFinite(video.duration) ? video.duration : Infinity);
+        state.exporting.i++;
+        state.exporting.pad = pad;
+        render();
+        const seg = await recordSegment(video, cue.t, end, opts);
+        if (!seg) break; // cancelled
+        const name = `pad ${pad} - ${fileTime(cue.t)}.wav`;
+        files.push({ name, data: wav24(seg.channels, seg.sampleRate) });
+        rows.push(`${pad}    ${fmt(cue.t).padEnd(9)}  ${(end - cue.t).toFixed(2).padStart(6)}s   ${cue.speed.toFixed(2)}x   ${fmtPitch(cue.pitch).trim()} st   ${name}`);
+      }
+    } catch (err) {
+      error = err;
+      console.warn('[Chop Pads] export failed:', err);
+    } finally {
+      engine.setMonitor(true);
+      video.pause();
+      video.muted = saved.muted;
+      video.volume = saved.vol;
+      video.playbackRate = saved.rate;
+      video.preservesPitch = saved.pp;
+      await seekTo(video, saved.t);
+      if (!saved.paused) video.play().catch(() => {});
+    }
+
+    const cancelled = state.exporting.cancel;
+    state.exporting = null;
+    render();
+    if (error) return toast(`EXPORT FAILED: ${error.message.toUpperCase()}`);
+    if (cancelled || !files.length) return toast('EXPORT CANCELLED');
+
+    const d = state.settings.drums;
+    const notes = [
+      'Chop Pads export',
+      '',
+      `Video:    https://www.youtube.com/watch?v=${state.videoId}`,
+      `Title:    ${title}`,
+      `Exported: ${new Date().toLocaleString()}`,
+      `Chop link (load these chops again): ${shareLink()}`,
+      '',
+      `Each WAV starts on its chop and runs to the next chop (at most ${EXPORT_MAX_SECONDS} s),`,
+      'at the original speed and pitch, 24-bit, ' + `${files.length ? (engine.ctx.sampleRate / 1000).toFixed(1) : ''} kHz stereo.`,
+      'The speed and pitch columns are what you set in Chop Pads, so you can redo them in your DAW.',
+      '',
+      'pad  start      length   speed   pitch  file',
+      ...rows,
+      '',
+      `Drums in Chop Pads were set to ${STYLES[d.style].name} at ${d.bpm} BPM.`,
+      '',
+      'GarageBand: drag the WAVs from Finder onto an audio track (or below the tracks to make',
+      'new ones), then arrange, cut and copy the regions on the grid.',
+      '',
+    ].join('\n');
+    files.push({ name: 'chops.txt', data: new TextEncoder().encode(notes) });
+
+    const bytes = zip(files);
+    if (globalThis.ChopPads.debug?.keepExports) {
+      globalThis.ChopPads.debug.lastExport = bytes; // test page: keep it, skip the download
+      return toast(`EXPORTED ${files.length - 1} CHOPS`);
+    }
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Chop Pads - ${title}.zip`;
+    a.style.display = 'none';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast(`EXPORTED ${files.length - 1} CHOPS`);
+  }
+
   // ---------------------------------------------------------------- keyboard
 
   const active = () => state.settings.on && !!state.videoId;
@@ -424,6 +651,11 @@
 
   function onKeyDown(e) {
     if (!active() || isTyping(e) || e.ctrlKey || e.metaKey) return;
+    if (state.exporting) {
+      if (e.code === 'Escape') state.exporting.cancel = true;
+      if (e.code === 'Escape' || padFromCode(e.code) || e.code === 'KeyB') consume(e);
+      return;
+    }
     const pad = padFromCode(e.code);
     if (pad && !e.altKey) {
       consume(e);
@@ -690,6 +922,7 @@
       el('div', { class: 'row' }, [
         key('copy', 'COPY LINK', 'Copy a link that loads these chops'),
         key('paste', 'PASTE', 'Load chops from a link or list'),
+        key('export', 'EXPORT WAV', 'Record every chop to its own WAV file (for GarageBand etc.)', { class: 'dark' }),
         el('div', { class: 'spacer' }),
         key('clear', 'CLEAR ALL', 'Remove every chop on this video'),
       ]),
@@ -716,7 +949,7 @@
     for (const b of pads) {
       const pad = b.dataset.pad;
       b.addEventListener('mousedown', (e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || state.exporting) return;
         e.preventDefault(); // keep keyboard focus on the page
         if (e.shiftKey) setCue(pad);
         else trigger(pad);
@@ -746,6 +979,7 @@
 
   function onAction(act) {
     const d = state.settings.drums;
+    if (state.exporting && act !== 'export') return toast('EXPORTING — ESC TO CANCEL');
     switch (act) {
       case 'off': return setOn(false);
       case 'on': return setOn(true);
@@ -773,6 +1007,7 @@
       case 'bpm+': return setDrum('bpm', clamp(d.bpm + 1, 50, 200));
       case 'tap': return tapTempo();
       case 'fills': return setDrum('fills', !d.fills);
+      case 'export': return exportChops();
       case 'copy':
         if (!Object.keys(state.cues).length) return toast('NO CHOPS YET');
         return copyText(shareLink());
@@ -864,7 +1099,12 @@
     const sel = state.selected;
     const c = state.cues[sel];
     const L = ui.lcd;
-    if (c) {
+    const ex = state.exporting;
+    if (ex) {
+      const filled = Math.round((ex.i / ex.n) * 12);
+      L.l1.textContent = `EXPORT ${ex.i}/${ex.n}  PAD ${ex.pad ?? '-'}`;
+      L.l2.textContent = `${'▓'.repeat(filled)}${'░'.repeat(12 - filled)}  ESC=STOP`;
+    } else if (c) {
       L.l1.textContent = `PAD ${sel}  ${fmt(c.t)}`;
       L.l2.textContent = `SPD ${fmtSpeed(c.speed)}  PIT ${fmtPitch(c.pitch)}st`;
     } else {
@@ -885,6 +1125,8 @@
     ui.lamps.drums?.classList.toggle('on', !!playing);
     ui.lamps.fills?.classList.toggle('on', d.fills);
     ui.vol.value = String(d.vol);
+    const exportKey = ui.unit.querySelector('[data-act="export"]');
+    if (exportKey) exportKey.lastChild.textContent = ex ? 'CANCEL' : 'EXPORT WAV';
 
     lastLive = undefined;
     lastBeat = undefined;
@@ -1014,7 +1256,7 @@
   // ---------------------------------------------------------------- start
 
   // Handle for the local test page (content-script globals aren't visible to YouTube).
-  globalThis.ChopPads.debug = { engine, state };
+  globalThis.ChopPads.debug = { engine, state, exportChops, render };
 
   (async () => {
     await loadSettings();

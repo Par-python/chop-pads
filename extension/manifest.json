@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Chop Pads",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Chop up any YouTube video, play the chops from your 0-9 keys with their own speed and pitch, over real sampled drums.",
   "icons": {
     "48": "icons/icon.svg",
@@ -49,6 +49,7 @@
       "js": [
         "patterns.js",
         "audio.js",
+        "export.js",
         "content.js"
       ],
       "run_at": "document_idle"

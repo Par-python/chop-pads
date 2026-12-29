@@ -28,6 +28,9 @@ put the chops on your **0–9** keys, and play them like pads.
 - **Sharing.** *Copy link* gives you a URL like
   `https://www.youtube.com/watch?v=ID#chops=1:12.5,2:30.25:1.1:-2`. Open it with the extension
   installed and the chops load. *Paste* takes the same link, or just the list.
+- **Export to WAV for GarageBand (or any DAW).** *EXPORT WAV* records every chop to its own
+  24-bit stereo WAV and downloads them in one ZIP, with a `chops.txt` listing each chop's time,
+  length, speed and pitch, the chop link and your drum tempo. See [Exporting](#exporting).
 - **Works in fullscreen**, and on Shorts.
 
 ## Controls
@@ -54,6 +57,26 @@ time you play a pitched chop, adds about 35 ms of delay to the sound while a cho
 and is skipped on videos whose audio the browser won't let extensions read.
 Seeking with YouTube's own controls puts the speed and pitch back to normal.
 
+## Exporting
+
+Click **EXPORT WAV** in the SET row. Each chop is recorded from its start to the next chop
+(16 seconds at most), at the original speed and pitch so you can rework it in your DAW.
+The LCD shows the progress; **Esc** (or the same button, now **CANCEL**) stops it.
+
+- **It records in real time, silently.** The video plays each chop while its sound is captured,
+  so ten chops take roughly as long as their combined length. You won't hear it.
+- **Starts land on the hit.** Recordings are lined up with the video's clock (measured to within
+  half a millisecond in Firefox and Chromium), then snapped to the sharpest attack within ±30 ms.
+- **Wait for ads to finish** before exporting; an ad that starts mid-export stops it.
+- Exports work on videos whose sound the browser lets extensions read (normal YouTube playback).
+
+**In GarageBand (Mac):** unzip, then drag the WAVs from Finder onto an audio track, or below the
+tracks to make new ones. Set the project tempo to the song's (the Carl Carlton example is about
+120 BPM), and cut, copy and arrange the regions on the grid.
+
+Only export and release audio you have the rights to use: putting out a track with a sample in it
+usually needs the sample cleared.
+
 ## Install
 
 ### Try it now (temporary)
@@ -79,6 +102,7 @@ extension/        the add-on (Manifest V2, no build step)
   content.js      pads, keyboard handling, UI (in a shadow DOM), storage
   audio.js        pitch shifter, drum sampler, sequencer
   patterns.js     drum grooves and fills
+  export.js       24-bit WAV and ZIP writers
   drums/          the drum samples (see Credits)
   background.js   Alt+Shift+P command
   popup/          toolbar popup with status and key help
@@ -88,6 +112,9 @@ test/harness.html a fake YouTube page for testing content.js in any browser
 - Lint: `npx web-ext lint --source-dir extension`
 - Run in a fresh Firefox profile with auto-reload: `npx web-ext run --source-dir extension --url https://www.youtube.com`
 - Package: `npx web-ext build --source-dir extension --artifacts-dir dist`
+- Export timing check: `python3 test/make-clicks.py` makes `test/clicks.wav` (a click on
+  every second); open `/test/harness.html?src=/test/clicks.wav` and run `await runExportCheck()`.
+  Every chop should start on a click (offset ≈ 0 ms).
 - Harness: `ffmpeg -f lavfi -i testsrc=duration=30:size=640x360:rate=30 -f lavfi -i sine=frequency=330:duration=30 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest test/sample.mp4`,
   then `python3 -m http.server 8731` and open <http://localhost:8731/test/harness.html>.
 

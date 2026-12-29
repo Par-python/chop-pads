@@ -3,3 +3,4 @@ dist/
 test/sample.mp4
 .DS_Store
 node_modules/
+test/clicks.wav
